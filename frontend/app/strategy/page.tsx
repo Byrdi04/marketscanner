@@ -131,7 +131,12 @@ const DEDUP_MODES = [
   { value: "game", label: "One per game (earliest price)" },
 ] as const;
 
-const LEAGUE_OPTIONS = ["NCAA", "NBA", "EuroLeague"] as const;
+const LEAGUE_OPTIONS = [
+  { value: "", label: "All leagues" },
+  { value: "NCAA", label: "NCAA" },
+  { value: "NBA", label: "NBA" },
+  { value: "EuroLeague", label: "EuroLeague" },
+] as const;
 const MARKET_OPTIONS = ["All", "Spread", "Total", "MoneyLine"] as const;
 
 const DIMENSION_ORDER = [
@@ -160,7 +165,7 @@ export default function StrategyPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [dedup, setDedup] = useState<string>("match_selection");
-  const [league, setLeague] = useState<string>("NCAA");
+  const [league, setLeague] = useState<string>("");
   const [market, setMarket] = useState<string>("All");
   const [minEv, setMinEv] = useState(0);
   const [maxEv, setMaxEv] = useState(RULE_EV_MAX);
@@ -439,16 +444,16 @@ const changeMaxOdds = (raw: number) => {
               <div className="mt-1 flex rounded-md border border-slate-700 overflow-hidden">
                 {LEAGUE_OPTIONS.map((l) => (
                   <button
-                    key={l}
+                    key={l.label}
                     type="button"
-                    onClick={() => setLeague(l)}
-                    className={`flex-1 px-3 py-1.5 text-sm font-medium transition-colors ${
-                      league === l
+                    onClick={() => setLeague(l.value)}
+                    className={`flex-1 px-2 py-1.5 text-sm font-medium transition-colors ${
+                      league === l.value
                         ? "bg-emerald-500 text-slate-950"
                         : "bg-slate-800/60 text-slate-300 hover:bg-slate-700/60"
                     }`}
                   >
-                    {l}
+                    {l.label}
                   </button>
                 ))}
               </div>
