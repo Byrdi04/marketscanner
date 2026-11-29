@@ -19,6 +19,7 @@ interface Opportunity {
   fair_odds: number;
   ev: number;
   commence_time: string;
+  league?: string;
 }
 
 interface PlacedBet {
@@ -177,7 +178,8 @@ export default function Home() {
           fair_odds: selectedBet.fair_odds,
           ev_percent: selectedBet.ev,
           stake: stake,
-          commence_time: selectedBet.commence_time
+          commence_time: selectedBet.commence_time,
+          league: selectedBet.league
         }),
       });
 
@@ -478,6 +480,17 @@ export default function Home() {
                       }`}
                     >
                       <td data-label="Match" className="px-5 py-4 font-medium text-slate-100">
+                        {bet.league && (
+                          <span
+                            className={`mr-2 inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                              bet.league === "NBA"
+                                ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                : "border border-sky-500/30 bg-sky-500/10 text-sky-300"
+                            }`}
+                          >
+                            {bet.league}
+                          </span>
+                        )}
                         {bet.match}
                         {/* Exposure Warning Badge */}
                         {exposure && (

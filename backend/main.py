@@ -192,7 +192,7 @@ LEAGUES = [
         },
         "match_strategy": "full_string",
         "score_source": "ncaa",         # per-league NCAA score connector (ADR-0003)
-        "notify": False,                # data-gathering only — no bet nudges
+        "notify": True,                 # real-bet league (ADR-0007) — placed/settled like NBA
     },
     {
         "name": "EuroLeague",
@@ -348,7 +348,7 @@ def restore_clv_jobs():
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
-    cursor.execute("SELECT DISTINCT game_starts_at FROM bets WHERE status = 'Pending'")
+    cursor.execute("SELECT DISTINCT game_starts_at, league FROM bets WHERE status = 'Pending'")
     real_rows = cursor.fetchall()
 
     cursor.execute(
@@ -364,7 +364,7 @@ def restore_clv_jobs():
         gt = _parse_game_start(row['game_starts_at'])
         if gt is None or not (now <= gt <= horizon):
             continue
-        schedule_near_close_job(row['game_starts_at'], "NBA")
+        schedule_near_close_job(row['game_starts_at'], row['league'] or "NBA")
         count += 1
 
     for row in paper_rows:
@@ -1804,7 +1804,8 @@ def init_db():
             result_score TEXT,
             closing_odds REAL,
             timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            game_starts_at TEXT
+            game_starts_at TEXT,
+            league TEXT DEFAULT 'NBA'
         )
     ''')
 
@@ -1920,6 +1921,9 @@ def init_db():
     # Migration: Add league column to paper_bets if missing (for existing DBs)
     _migrate_add_league_column()
 
+    # Migration: Add league column to real bets if missing (backfill NBA)
+    _migrate_add_bets_league_column()
+
     # Migration: Add league column to market_snapshots if missing (for existing DBs)
     _migrate_add_market_snapshots_league_column()
 
@@ -1941,6 +1945,25 @@ def _migrate_add_league_column():
     except sqlite3.OperationalError:
         # Column already exists — no problem
         pass
+
+def _migrate_add_bets_league_column():
+    """Add a league column to the real bets table if missing.
+
+    Promotes NCAA to a real-bet league (ADR-0007): place_bet stamps league on
+    insert and settlement / near-close route by it. Existing rows predate the
+    column and are all NBA, so backfill them via DEFAULT 'NBA'."""
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cursor = conn.cursor()
+        cols = {row[1] for row in cursor.execute("PRAGMA table_info(bets)").fetchall()}
+        if "league" not in cols:
+            cursor.execute("ALTER TABLE bets ADD COLUMN league TEXT DEFAULT 'NBA'")
+            cursor.execute("UPDATE bets SET league = 'NBA' WHERE league IS NULL")
+            conn.commit()
+            print("✅ Migration: Added league column to bets (backfilled NBA).")
+        conn.close()
+    except Exception as e:
+        print(f"Warning: bets league migration skipped ({e}).")
 
 def _migrate_add_market_snapshots_league_column():
     """Add league to market_snapshots if missing. Historical snapshots are NBA
@@ -2329,6 +2352,7 @@ class BetRequest(BaseModel):
     ev_percent: float
     stake: float
     commence_time: str
+    league: str = "NBA"
 
 class NotificationConfig(BaseModel):
     enabled: bool
@@ -2361,36 +2385,60 @@ def health():
 
 @app.get("/api/opportunities")
 def get_opportunities(refresh: bool = False):
-    # NBA pricing comes from the league's provider (pinnapi, ADR-0004) so the
-    # home view prices from the same sharp feed bets are priced from. The Odds
-    # API is retired from the pull path.
-    nba_league = _league_by_name("NBA") or LEAGUES[0]
+    # Combined home feed (ADR-0007, D7): iterate every real-bet league
+    # (notify=True — NBA, NCAA) and return ONE list, each opportunity tagged
+    # with its league. Pricing comes from each league's provider (pinnapi,
+    # ADR-0004) so the home view prices from the same sharp feed bets are
+    # priced from. sport_id=3 already carries NBA + NCAA, so the pinnapi pull
+    # cache is shared across leagues and adds no extra quota.
+    leagues = [l for l in LEAGUES if l.get("notify", True)]
+    if not leagues:
+        leagues = [LEAGUES[0]]
 
-    # 1. Get Data
-    danske_data = fetch_danske_spil(nba_league)
-    # If refresh=True, we ask for fresh data (checks the shared-clock timer).
-    # If refresh=False, we accept whatever is in memory. Manual refreshes use
-    # PURPOSE_MANUAL (5-min freshness) so you get near-real-time lines when you
-    # explicitly refresh, while the same pull resets the shared clock.
-    pinnacle_data = fetch_pinnacle_for_league(
-        nba_league, require_fresh=refresh, purpose=PURPOSE_MANUAL)
-    
-    if not danske_data: # If Danske fails, we can't do anything
-        return {"message": "Error fetching Danske Spil", "data": []}
-    
-    # If we have no Pinnacle data at all (first run), we might return empty
-    if not pinnacle_data:
-        # Optional: Force fetch if it's the very first run ever
+    all_opportunities = []
+    pinnacle_combined = []
+
+    for league in leagues:
+        league_name = league["name"]
+
+        danske_data = fetch_danske_spil(league)
+        # If refresh=True, we ask for fresh data (checks the shared-clock timer).
+        # If refresh=False, we accept whatever is in memory. Manual refreshes use
+        # PURPOSE_MANUAL (5-min freshness) so you get near-real-time lines when
+        # you explicitly refresh, while the same pull resets the shared clock.
         pinnacle_data = fetch_pinnacle_for_league(
-            nba_league, require_fresh=True, purpose=PURPOSE_MANUAL)
+            league, require_fresh=refresh, purpose=PURPOSE_MANUAL)
 
-    # ... piggyback update ...
-    update_clv_for_placed_bets(pinnacle_data)
+        if not danske_data:
+            # If Danske fails for this league, we can't analyze it; keep the
+            # rest of the feed working and report the partial set.
+            print(f"⚠️ {league_name}: fetch_danske_spil returned nothing; "
+                  f"skipping league in combined feed.")
+            continue
 
-    opportunities = run_analysis(danske_data, pinnacle_data)
+        # If we have no Pinnacle data at all (first run), we might return empty
+        if not pinnacle_data:
+            # Optional: Force fetch if it's the very first run ever
+            pinnacle_data = fetch_pinnacle_for_league(
+                league, require_fresh=True, purpose=PURPOSE_MANUAL)
 
-    log_paper_bets(opportunities)
-    
+        pinnacle_combined.extend(pinnacle_data)
+
+        opportunities = run_analysis(danske_data, pinnacle_data)
+        for opp in opportunities:
+            opp["league"] = league_name
+        all_opportunities.extend(opportunities)
+
+        # NCAA paper logging continues alongside real betting (D10), exactly as
+        # NBA already does every scan, so strategy analysis keeps growing.
+        log_paper_bets(opportunities)
+
+    # ... piggyback update (once, over the combined feed; it is league-scoped
+    # internally by bet league) ...
+    update_clv_for_placed_bets(pinnacle_combined)
+
+    all_opportunities.sort(key=lambda x: x["ev"], reverse=True)
+
     return {
         "timestamp": datetime.now().isoformat(),
         "pinnacle_age": pinnapi_raw_cache["last_updated"],
@@ -2399,8 +2447,8 @@ def get_opportunities(refresh: bool = False):
         "soft_cap": PINNAPI_SOFT_CAP,
         "ceiling": PINNAPI_DAILY_CEILING,
         "next_scan_eta": _next_scan_eta(),
-        "count": len(opportunities),
-        "data": opportunities
+        "count": len(all_opportunities),
+        "data": all_opportunities
     }
 
 # ---------------------------------------------------------
@@ -2410,6 +2458,18 @@ def get_opportunities(refresh: bool = False):
 @app.post("/api/place-bet")
 def place_bet(bet: BetRequest):
     try:
+        # Resolve the league config (ADR-0007). Only real-bet leagues (notify:
+        # True — NBA, NCAA) can take a live bet; paper-only leagues (EuroLeague)
+        # are rejected so paper data is never confused with a placed wager.
+        league_conf = _league_by_name(bet.league)
+        if league_conf is None or not league_conf.get("notify", True):
+            raise HTTPException(
+                status_code=400,
+                detail=f"League {bet.league!r} is paper-data-only and cannot take a "
+                       f"real bet. Real-bet leagues: "
+                       f"{[l['name'] for l in LEAGUES if l.get('notify', True)]}."
+            )
+
         final_time = bet.commence_time if bet.commence_time else datetime.utcnow().isoformat()
 
         conn = sqlite3.connect(DB_NAME)
@@ -2417,9 +2477,9 @@ def place_bet(bet: BetRequest):
         cursor.execute('''
             INSERT INTO bets (
                 match_name, selection, market_type, handicap, 
-                danske_odds, fair_odds, ev_percent, stake, game_starts_at
+                danske_odds, fair_odds, ev_percent, stake, game_starts_at, league
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             bet.match_name, 
             bet.selection, 
@@ -2429,16 +2489,20 @@ def place_bet(bet: BetRequest):
             bet.fair_odds, 
             bet.ev_percent, 
             bet.stake,
-            bet.commence_time
+            bet.commence_time,
+            league_conf["name"]
         ))
         conn.commit()
         conn.close()
 
         # --- ARM THE NEAR-CLOSE PULSE ---
-        # Real bets are NBA (notify=True); arm the closing-line job for this game.
+        # Arm the closing-line job for this game, tagged by the bet's league
+        # (NCAA real bets get their own closing-line capture like NBA).
         if final_time:
-            schedule_near_close_job(final_time, "NBA")
+            schedule_near_close_job(final_time, league_conf["name"])
         return {"message": "Bet placed successfully"}
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"Error placing bet: {e}")
         raise HTTPException(status_code=500, detail=str(e))
